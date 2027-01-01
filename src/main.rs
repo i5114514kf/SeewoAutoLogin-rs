@@ -773,16 +773,12 @@ fn main() -> Result<(), slint::PlatformError> {
     }) {
         Ok((tray, rx)) => {
             let ui_weak = ui.as_weak();
-            let quit_config = config.clone();
-            let quit_dir = data_dir.clone();
             let tray_ctrl = overlay.ctrl.clone();
             let tray_dismissed = overlay.dismissed.clone();
             let tray_overlay_window = overlay_window.as_weak();
             std::thread::spawn(move || {
                 for ev in rx {
                     let ui_weak = ui_weak.clone();
-                    let quit_config = quit_config.clone();
-                    let quit_dir = quit_dir.clone();
                     let tray_ctrl = tray_ctrl.clone();
                     let tray_dismissed = tray_dismissed.clone();
                     let tray_overlay_window = tray_overlay_window.clone();
@@ -815,21 +811,10 @@ fn main() -> Result<(), slint::PlatformError> {
                                     }
                                 }
                                 tray::TrayEvent::Exit => {
-                                    // 退出前补一次续期（最多等 12 秒）
-                                    let cfg = quit_config.clone();
-                                    let dir = quit_dir.clone();
-                                    let (tx, rx) = mpsc::channel::<()>();
-                                    std::thread::spawn(move || {
-                                        let _ = std::panic::catch_unwind(
-                                            std::panic::AssertUnwindSafe(|| {
-                                                keepalive::run_keepalive(
-                                                    &cfg, &dir, true, None,
-                                                );
-                                            }),
-                                        );
-                                        let _ = tx.send(());
-                                    });
-                                    let _ = rx.recv_timeout(Duration::from_secs(12));
+                                    // 直接退出整个程序，不留后台
+                                    if let Some(ov) = tray_overlay_window.upgrade() {
+                                        let _ = ov.hide();
+                                    }
                                     let _ = slint::quit_event_loop();
                                 }
                             }
