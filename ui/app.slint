@@ -1,0 +1,444 @@
+import { Button, CheckBox, LineEdit, Palette, ScrollView } from "std-widgets.slint";
+
+export struct AccountRow {
+    id: string,
+    name: string,
+    username: string,
+    status: string,
+    source: string,
+}
+
+export component MainWindow inherits Window {
+    icon: @image-url("app-icon.png");
+    in-out property <int> page: 0;
+    in-out property <[AccountRow]> accounts: [];
+    in-out property <bool> add-dialog-visible: false;
+    in-out property <string> add-username: "";
+    in-out property <string> add-password: "";
+
+    in-out property <string> cloud-url: "";
+    in-out property <string> cloud-admin-token: "";
+    in-out property <bool> cloud-auto-sync: false;
+    in-out property <string> cloud-status: "";
+    in-out property <string> cloud-last-sync: "";
+    in-out property <bool> autostart: false;
+    in-out property <string> autostart-status: "";
+    in-out property <string> health-status: "";
+
+    callback add-account(string, string);
+    callback remove-account(int);
+    callback login-account(int);
+    callback save-cloud-settings(string, bool, string);
+    callback sync-cloud-now();
+    callback upload-cloud();
+    callback toggle-autostart(bool);
+    callback refresh-all();
+    callback open-github();
+
+    // 控件统一用深色配色，避免默认浅色主题的黑色文字落在深色背景上
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    title: "SeewoAutoLogin";
+    width: 980px;
+    height: 640px;
+    background: #1c1c1e;
+
+    HorizontalLayout {
+        // ===== 侧边栏 =====
+        Rectangle {
+            width: 180px;
+            background: #242426;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 6px;
+
+                Text {
+                    text: "SeewoAutoLogin";
+                    color: #ffffff;
+                    font-size: 15px;
+                    font-weight: 600;
+                }
+
+                Rectangle { height: 1px; background: #353537; }
+
+                Rectangle {
+                    height: 36px;
+                    border-radius: 6px;
+                    background: root.page == 0 ? #2f2f33 : transparent;
+                    Text {
+                        x: 12px;
+                        y: 8px;
+                        text: "账号管理";
+                        color: root.page == 0 ? #ffffff : #a0a0a5;
+                        font-size: 14px;
+                    }
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.page = 0; }
+                    }
+                }
+
+                Rectangle {
+                    height: 36px;
+                    border-radius: 6px;
+                    background: root.page == 1 ? #2f2f33 : transparent;
+                    Text {
+                        x: 12px;
+                        y: 8px;
+                        text: "设置";
+                        color: root.page == 1 ? #ffffff : #a0a0a5;
+                        font-size: 14px;
+                    }
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.page = 1; }
+                    }
+                }
+
+                Rectangle {
+                    height: 36px;
+                    border-radius: 6px;
+                    background: root.page == 2 ? #2f2f33 : transparent;
+                    Text {
+                        x: 12px;
+                        y: 8px;
+                        text: "关于";
+                        color: root.page == 2 ? #ffffff : #a0a0a5;
+                        font-size: 14px;
+                    }
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.page = 2; }
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                Text {
+                    text: "v0.1.0 · Rust";
+                    color: #98989e;
+                    font-size: 11px;
+                }
+            }
+        }
+
+        // ===== 主区域 =====
+        Rectangle {
+            background: #1c1c1e;
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+
+                // ----- 账号管理 -----
+                if root.page == 0 : VerticalLayout {
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "账号管理";
+                            color: #ffffff;
+                            font-size: 20px;
+                            font-weight: 600;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: "全部续期";
+                            width: 96px;
+                            height: 32px;
+                            clicked => { root.refresh-all(); }
+                        }
+                        Button {
+                            text: "添加账号";
+                            width: 96px;
+                            height: 32px;
+                            clicked => { root.add-dialog-visible = true; }
+                        }
+                    }
+
+                    if root.health-status != "" : Text {
+                        text: root.health-status;
+                        color: #8e8e93;
+                        font-size: 12px;
+                    }
+
+                    Rectangle { height: 1px; background: #2e2e31; }
+
+                    if root.accounts.length == 0 : Text {
+                        text: "还没有账号。点击「添加账号」开始。";
+                        color: #8e8e93;
+                        font-size: 14px;
+                    }
+
+                    if root.accounts.length > 0 : ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 8px;
+                            for a[i] in root.accounts : Rectangle {
+                                height: 56px;
+                                background: #262628;
+                                border-radius: 8px;
+
+                                Text {
+                                    x: 14px;
+                                    y: 8px;
+                                    text: a.name;
+                                    color: #ffffff;
+                                    font-size: 14px;
+                                }
+                                Text {
+                                    x: 14px;
+                                    y: 30px;
+                                    text: a.username;
+                                    color: #8e8e93;
+                                    font-size: 12px;
+                                }
+                                Text {
+                                    x: parent.width - 330px;
+                                    y: 20px;
+                                    width: 70px;
+                                    text: a.source == "cloud" ? "云端" : "本地";
+                                    color: #8e8e93;
+                                    font-size: 11px;
+                                    horizontal-alignment: right;
+                                }
+                                Text {
+                                    x: parent.width - 250px;
+                                    y: 20px;
+                                    width: 70px;
+                                    text: a.status;
+                                    color: #8e8e93;
+                                    font-size: 12px;
+                                    horizontal-alignment: right;
+                                }
+                                Button {
+                                    x: parent.width - 160px;
+                                    y: 13px;
+                                    width: 70px;
+                                    height: 30px;
+                                    text: "登录";
+                                    clicked => { root.login-account(i); }
+                                }
+                                Button {
+                                    x: parent.width - 82px;
+                                    y: 13px;
+                                    width: 70px;
+                                    height: 30px;
+                                    text: "删除";
+                                    clicked => { root.remove-account(i); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ----- 设置 -----
+                if root.page == 1 : VerticalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: "设置";
+                        color: #ffffff;
+                        font-size: 20px;
+                        font-weight: 600;
+                    }
+                    Rectangle { height: 1px; background: #2e2e31; }
+
+                    Text {
+                        text: "云端账号池";
+                        color: #ffffff;
+                        font-size: 16px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "填写账号池地址（Cloudflare Worker 的 /api/pool），新设备拉取后账号会合并进本地列表。";
+                        color: #8e8e93;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            placeholder-text: "https://xxx.workers.dev/api/pool";
+                            text <=> root.cloud-url;
+                            horizontal-stretch: 1;
+                        }
+                        Button {
+                            text: "保存并同步";
+                            width: 100px;
+                            height: 32px;
+                            clicked => { root.save-cloud-settings(root.cloud-url, root.cloud-auto-sync, root.cloud-admin-token); }
+                        }
+                        Button {
+                            text: "立即同步";
+                            width: 84px;
+                            height: 32px;
+                            clicked => { root.sync-cloud-now(); }
+                        }
+                        Button {
+                            text: "上传到云端";
+                            width: 100px;
+                            height: 32px;
+                            clicked => { root.upload-cloud(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "管理令牌";
+                            color: #d0d0d5;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                        }
+                        LineEdit {
+                            placeholder-text: "可选：Worker 配置了 ADMIN_TOKEN 时填写";
+                            text <=> root.cloud-admin-token;
+                            input-type: InputType.password;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    CheckBox {
+                        text: "启动时自动同步";
+                        checked <=> root.cloud-auto-sync;
+                    }
+                    Text {
+                        text: root.cloud-status;
+                        color: #d0d0d5;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.cloud-last-sync;
+                        color: #8e8e93;
+                        font-size: 12px;
+                    }
+
+                    Rectangle { height: 1px; background: #2e2e31; }
+
+                    Text {
+                        text: "启动";
+                        color: #ffffff;
+                        font-size: 16px;
+                        font-weight: 600;
+                    }
+                    CheckBox {
+                        text: "开机自启（以 --minimized 启动，只驻留托盘）";
+                        checked <=> root.autostart;
+                        toggled => { root.toggle-autostart(root.autostart); }
+                    }
+                    Text {
+                        text: root.autostart-status;
+                        color: #8e8e93;
+                        font-size: 12px;
+                    }
+                }
+
+                // ----- 关于 -----
+                if root.page == 2 : VerticalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: "关于";
+                        color: #ffffff;
+                        font-size: 20px;
+                        font-weight: 600;
+                    }
+                    Rectangle { height: 1px; background: #2e2e31; }
+                    Text {
+                        text: "SeewoAutoLogin（Rust 重写版）";
+                        color: #d0d0d5;
+                        font-size: 14px;
+                    }
+                    Text {
+                        text: "GitHub：https://github.com/i5114514kf/SeewoAutoLogin-rs";
+                        color: #d0d0d5;
+                        font-size: 13px;
+                    }
+                    Button {
+                        text: "打开 GitHub 仓库";
+                        width: 160px;
+                        height: 32px;
+                        clicked => { root.open-github(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ===== 添加账号弹窗 =====
+    if root.add-dialog-visible : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.78);
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.add-dialog-visible = false; }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 380px;
+                    height: 230px;
+                    background: #242426;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: #3a3a3d;
+
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "添加账号";
+                            color: #ffffff;
+                            font-size: 16px;
+                            font-weight: 600;
+                        }
+                        LineEdit {
+                            placeholder-text: "账号（手机号或用户名）";
+                            text <=> root.add-username;
+                        }
+                        LineEdit {
+                            placeholder-text: "密码";
+                            input-type: password;
+                            text <=> root.add-password;
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            Button {
+                                text: "取消";
+                                width: 72px;
+                                height: 30px;
+                                clicked => { root.add-dialog-visible = false; }
+                            }
+                            Button {
+                                text: "确定";
+                                width: 72px;
+                                height: 30px;
+                                clicked => {
+                                    root.add-account(root.add-username, root.add-password);
+                                    root.add-username = "";
+                                    root.add-password = "";
+                                    root.add-dialog-visible = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export { OverlayWindow, OverlayAccount } from "overlay.slint";

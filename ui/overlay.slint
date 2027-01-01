@@ -1,0 +1,152 @@
+// Seewo 账号悬浮窗（对应原 C# 项目的 SeewoOverlay）：
+// 当希沃白板 EasiNote 的可见账号列表（最多 6 个）之外还有账号时，
+// 悬浮在希沃窗口上显示「未加入希沃列表」的账号。
+//
+// 仅使用核心元素（Rectangle / Text / TouchArea / 布局），无动画、渐变、阴影、图片。
+
+export struct OverlayAccount {
+    name: string,
+    masked: string,
+}
+
+export component OverlayWindow inherits Window {
+    // 账号列表：name 为主文字，masked 为脱敏联系方式（如 138****1234）
+    in-out property <[OverlayAccount]> accounts: [];
+    // 标题文案（不叫 title：Window 自带不可覆盖的内建属性 title）
+    in-out property <string> heading: "未加入希沃列表";
+    // 状态提示（如「正在刷新中…」），空字符串时不显示
+    in-out property <string> status: "";
+
+    // 点击某个账号：传入 accounts 中的索引，由 Rust 侧把它移到列表第一位并重启希沃白板
+    callback pick(int);
+    // 点击右上角 ✕
+    callback dismiss();
+
+    // 窗口内建属性
+    title: root.heading;
+    no-frame: true;
+    background: transparent;
+    width: 200px;
+    height: min(content-layout.preferred-height, 400px);
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 200px;
+        height: min(content-layout.preferred-height, 400px);
+        background: #CC1C1C1E;
+        border-radius: 14px;
+        clip: true;
+
+        content-layout := VerticalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 20px;
+            padding-bottom: 20px;
+            spacing: 8px;
+
+            // ----- 标题栏 -----
+            HorizontalLayout {
+                spacing: 6px;
+
+                Text {
+                    text: root.heading;
+                    color: #ffffff;
+                    font-size: 13px;
+                    font-weight: 600;
+                    height: 22px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 6px;
+                    background: #2C2C2E;
+
+                    Text {
+                        x: 0;
+                        y: 0;
+                        width: 22px;
+                        height: 22px;
+                        text: "✕";
+                        color: #a0a0a5;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => { root.dismiss(); }
+                    }
+                }
+            }
+
+            // ----- 状态行（空则隐藏）-----
+            if root.status != "" : Text {
+                text: root.status;
+                color: #8e8e93;
+                font-size: 11px;
+                height: 16px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            // ----- 账号列表 -----
+            for a[idx] in root.accounts : Rectangle {
+                height: 44px;
+                background: #2C2C2E;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: #3A3A3A;
+
+                Text {
+                    x: 10px;
+                    y: 5px;
+                    width: parent.width - 20px;
+                    height: 20px;
+                    text: a.name;
+                    color: #ffffff;
+                    font-size: 13px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    x: 10px;
+                    y: 25px;
+                    width: parent.width - 20px;
+                    height: 15px;
+                    text: a.masked;
+                    color: #8e8e93;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: pointer;
+                    clicked => { root.pick(idx); }
+                }
+            }
+
+            // ----- 空列表提示 -----
+            if root.accounts.length == 0 : Text {
+                text: "暂无更多账号";
+                color: #8e8e93;
+                font-size: 12px;
+                height: 30px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

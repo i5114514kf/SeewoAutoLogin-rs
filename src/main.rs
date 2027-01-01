@@ -1,0 +1,959 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod auth;
+mod autostart;
+mod cloud;
+mod config;
+mod dpapi;
+mod elevation;
+mod hosts;
+mod keepalive;
+mod logger;
+mod overlay;
+mod qr;
+mod seewo;
+mod sso;
+mod sso_server;
+mod tray;
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
+
+/// 取 Slint 窗口的 Win32 HWND（需窗口已 show 并跑过事件循环）。
+fn window_hwnd(window: &slint::Window) -> Option<isize> {
+    let wh = window.window_handle();
+    let handle = wh.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as isize),
+        _ => None,
+    }
+}
+
+fn hwnd_of(ui: &MainWindow) -> Option<isize> {
+    window_hwnd(ui.window())
+}
+
+/// 向窗口发 WM_CLOSE（切换账号后关闭希沃主窗口，随后由线程重新拉起）。
+fn close_window(hwnd: isize) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+    unsafe {
+        SendMessageW(hwnd, 0x0010, 0, 0);
+    }
+}
+
+slint::include_modules!();
+
+/// 悬浮窗状态（模型 + 跟随器 + 用户是否已手动关闭）。
+#[derive(Clone)]
+struct OverlayUi {
+    model: Rc<VecModel<OverlayAccount>>,
+    ctrl: Option<Arc<overlay::Overlay>>,
+    dismissed: Arc<AtomicBool>,
+}
+
+impl OverlayUi {
+    /// 把希沃生效区（前 6 个）之外的账号同步到悬浮窗，并按需启用/停用跟随。
+    fn refresh(&self, cfg: &config::Config) {
+        let rows: Vec<OverlayAccount> = cfg
+            .accounts
+            .iter()
+            .skip(sso::MAX_VISIBLE_ACCOUNTS)
+            .map(|a| OverlayAccount {
+                name: a.display_name().into(),
+                masked: a.masked_contact().into(),
+            })
+            .collect();
+        let has_more = !rows.is_empty();
+        self.model.set_vec(rows);
+        if let Some(o) = &self.ctrl {
+            o.update_status(overlay::OverlayStatus {
+                enabled: has_more,
+                dismissed: self.dismissed.load(Ordering::Relaxed),
+            });
+        }
+    }
+}
+
+fn status_text(a: &config::Account) -> String {
+    match a.health_state.as_str() {
+        "ok" => "正常".into(),
+        "warn" => "重试中".into(),
+        "bad" => "需处理".into(),
+        _ => {
+            if a.has_token() {
+                "已登录".into()
+            } else {
+                "未登录".into()
+            }
+        }
+    }
+}
+
+fn account_rows(cfg: &config::Config) -> Vec<AccountRow> {
+    cfg.accounts
+        .iter()
+        .map(|a| AccountRow {
+            id: a.id.clone().into(),
+            name: a.display_name().into(),
+            username: a.username.clone().into(),
+            status: status_text(a).into(),
+            source: a.source.clone().into(),
+        })
+        .collect()
+}
+
+/// 汇总健康状态文案（账号页顶部）。
+fn health_summary(cfg: &config::Config) -> String {
+    let total = cfg.accounts.len();
+    let ok = cfg.accounts.iter().filter(|a| a.health_state == "ok").count();
+    let warn = cfg.accounts.iter().filter(|a| a.health_state == "warn").count();
+    let bad = cfg.accounts.iter().filter(|a| a.health_state == "bad").count();
+    if total == 0 {
+        return String::new();
+    }
+    let mut msg = format!("账号 {total} 个：正常 {ok}，重试中 {warn}，需处理 {bad}");
+    if let Some(last) = cfg
+        .accounts
+        .iter()
+        .rev()
+        .find(|a| !a.health_message.is_empty())
+    {
+        msg.push_str(&format!(" · 最近：{}", last.health_message));
+    }
+    msg
+}
+
+/// 后台线程拉取云端账号池，UI 线程用 100ms 定时器轮询结果后合并。
+fn start_cloud_sync(
+    config: Arc<Mutex<config::Config>>,
+    model: Rc<VecModel<AccountRow>>,
+    data_dir: PathBuf,
+    ui: slint::Weak<MainWindow>,
+    overlay: OverlayUi,
+) {
+    let cloud_cfg = {
+        let Ok(cfg) = config.lock() else { return };
+        cfg.cloud.clone()
+    };
+    if !cloud_cfg.is_configured() {
+        if let Some(ui) = ui.upgrade() {
+            ui.set_cloud_status("未填写账号池地址".into());
+        }
+        return;
+    }
+    let rx = cloud::spawn_sync(cloud_cfg);
+    let timer = Rc::new(Timer::default());
+    let timer_in_cb = timer.clone();
+    let timer_overlay = overlay;
+    timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            Ok(Ok(sync)) => {
+                timer_in_cb.stop();
+                let report = {
+                    let Ok(mut cfg) = config.lock() else { return };
+                    let report = cloud::merge_accounts(&mut cfg.accounts, &sync.pool);
+                    if !sync.from_cache {
+                        cfg.cloud.stamp_last_sync();
+                    }
+                    cfg.save(&data_dir);
+                    timer_overlay.refresh(&cfg);
+                    report
+                };
+                let (rows, health, last) = {
+                    let Ok(cfg) = config.lock() else { return };
+                    (
+                        account_rows(&cfg),
+                        health_summary(&cfg),
+                        cfg.cloud
+                            .last_sync
+                            .clone()
+                            .map(|t| format!("上次同步：{t}"))
+                            .unwrap_or_default(),
+                    )
+                };
+                model.set_vec(rows);
+                if let Some(ui) = ui.upgrade() {
+                    let mut msg = format!(
+                        "已同步：云端 {} 个，新增 {}，本地已有跳过 {}",
+                        sync.pool.accounts.len(),
+                        report.added,
+                        report.skipped_existing
+                    );
+                    if sync.from_cache {
+                        if let Some(err) = &sync.network_error {
+                            msg.push_str(&format!("（网络失败，使用本地缓存：{err}）"));
+                        }
+                    }
+                    ui.set_cloud_status(msg.into());
+                    ui.set_cloud_last_sync(last.into());
+                    ui.set_health_status(health.into());
+                }
+                logger::info("云端账号同步完成");
+            }
+            Ok(Err(e)) => {
+                timer_in_cb.stop();
+                if let Some(ui) = ui.upgrade() {
+                    ui.set_cloud_status(format!("同步失败：{e}").into());
+                }
+                logger::warn(&format!("云端账号同步失败: {e}"));
+            }
+            Err(TryRecvError::Disconnected) => {
+                timer_in_cb.stop();
+                if let Some(ui) = ui.upgrade() {
+                    ui.set_cloud_status("同步线程异常退出".into());
+                }
+            }
+        }
+    });
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    let data_dir = config::data_dir();
+    logger::init(&data_dir);
+    logger::info("SeewoAutoLogin (Rust) 启动");
+
+    // 管理员权限：SSO 快捷登录需要 hosts 映射与本地网关
+    if !elevation::is_admin() {
+        if std::env::args().any(|a| a == "--elevated") {
+            logger::warn("提权重启后仍未获得管理员权限，以降级模式运行");
+        } else {
+            logger::info("非管理员权限，请求 UAC 提权重启");
+            if elevation::try_elevate() {
+                return Ok(());
+            }
+            logger::warn("用户取消 UAC 或提权失败，以降级模式继续运行（SSO 快捷登录可能失效）");
+        }
+    }
+
+    let config = Arc::new(Mutex::new(config::Config::load(&data_dir)));
+    let model = Rc::new(VecModel::<AccountRow>::from(Vec::<AccountRow>::new()));
+
+    let ui = MainWindow::new()?;
+    ui.set_accounts(ModelRc::from(model.clone()));
+
+    // 回填云端设置与健康状态
+    {
+        let cfg = config.lock().unwrap();
+        ui.set_cloud_url(cfg.cloud.url.clone().into());
+        ui.set_cloud_admin_token(cfg.cloud.admin_token.clone().into());
+        ui.set_cloud_auto_sync(cfg.cloud.auto_sync);
+        ui.set_cloud_status(
+            if cfg.cloud.url.trim().is_empty() {
+                "未配置云端账号池".into()
+            } else {
+                "未同步".into()
+            },
+        );
+        ui.set_cloud_last_sync(
+            cfg.cloud
+                .last_sync
+                .as_ref()
+                .map(|t| format!("上次同步：{t}"))
+                .unwrap_or_default()
+                .into(),
+        );
+        model.set_vec(account_rows(&cfg));
+        ui.set_health_status(health_summary(&cfg).into());
+    }
+
+    // 悬浮窗：超过希沃生效区（6 个）的账号用悬浮窗展示。
+    // 先 show 再 hide 让 Slint/winit 创建原生窗口并拿到 HWND，之后由 overlay 跟踪线程按需显示。
+    let overlay_window = OverlayWindow::new()?;
+    let overlay_model = Rc::new(VecModel::<OverlayAccount>::from(Vec::<OverlayAccount>::new()));
+    overlay_window.set_accounts(ModelRc::from(overlay_model.clone()));
+    overlay_window.set_heading("未加入希沃列表".into());
+    overlay_window.set_status("".into());
+    overlay_window.show()?;
+    let overlay_hwnd = window_hwnd(overlay_window.window()).unwrap_or(0);
+    overlay_window.hide()?;
+    let overlay_ctrl = match overlay::Overlay::start(overlay::OverlayConfig::new(overlay_hwnd)) {
+        Ok(o) => Some(Arc::new(o)),
+        Err(e) => {
+            logger::warn(&format!("悬浮窗跟踪启动失败: {e}"));
+            None
+        }
+    };
+    let overlay = OverlayUi {
+        model: overlay_model,
+        ctrl: overlay_ctrl,
+        dismissed: Arc::new(AtomicBool::new(false)),
+    };
+    {
+        let cfg = config.lock().unwrap();
+        overlay.refresh(&cfg);
+    }
+
+    // 悬浮窗：点击账号 → 提到列表首位 → 保存 → 关闭希沃主窗口 → 2 秒后重新启动
+    {
+        let overlay = overlay.clone();
+        let config = config.clone();
+        let data_dir = data_dir.clone();
+        let model = model.clone();
+        let ui_weak = ui.as_weak();
+        let overlay_weak = overlay_window.as_weak();
+        overlay_window.on_pick(move |idx| {
+            let idx = idx.max(0) as usize;
+            let (rows, health) = {
+                let Ok(mut cfg) = config.lock() else { return };
+                let pos = sso::MAX_VISIBLE_ACCOUNTS + idx;
+                if pos >= cfg.accounts.len() {
+                    return;
+                }
+                let acc = cfg.accounts.remove(pos);
+                logger::info(&format!("悬浮窗切换账号: {}", acc.display_name()));
+                cfg.accounts.insert(0, acc);
+                cfg.save(&data_dir);
+                overlay.refresh(&cfg);
+                (account_rows(&cfg), health_summary(&cfg))
+            };
+            model.set_vec(rows);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_health_status(health.into());
+            }
+            if let Some(ov) = overlay_weak.upgrade() {
+                let _ = ov.hide();
+            }
+            std::thread::spawn(move || {
+                if let Some(win) = seewo::find_main_window() {
+                    close_window(win.hwnd);
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                match seewo::find_executable() {
+                    Some(exe) => {
+                        if let Err(e) = std::process::Command::new(&exe).spawn() {
+                            logger::warn(&format!("重新启动希沃失败: {e}"));
+                        }
+                    }
+                    None => logger::warn("未找到希沃白板可执行文件，无法重新启动"),
+                }
+            });
+        });
+    }
+
+    // 悬浮窗：点击 ✕ → 本次会话不再自动弹出
+    {
+        let overlay = overlay.clone();
+        let overlay_weak = overlay_window.as_weak();
+        overlay_window.on_dismiss(move || {
+            overlay.dismissed.store(true, Ordering::Relaxed);
+            if let Some(ov) = overlay_weak.upgrade() {
+                let _ = ov.hide();
+            }
+            if let Some(ctrl) = &overlay.ctrl {
+                let snap = ctrl.snapshot();
+                ctrl.update_status(overlay::OverlayStatus {
+                    enabled: snap.enabled,
+                    dismissed: true,
+                });
+            }
+            logger::info("用户关闭悬浮窗");
+        });
+    }
+
+    // 添加账号
+    {
+        let config = config.clone();
+        let model = model.clone();
+        let data_dir = data_dir.clone();
+        let ui_weak = ui.as_weak();
+        let overlay = overlay.clone();
+        ui.on_add_account(move |username, password| {
+            let username = username.to_string();
+            let password = password.to_string();
+            if username.trim().is_empty() {
+                return;
+            }
+            let (rows, health) = {
+                let Ok(mut cfg) = config.lock() else { return };
+                let id = format!("acc-{}", chrono::Utc::now().timestamp_millis());
+                cfg.accounts.push(config::Account {
+                    id,
+                    name: username.clone(),
+                    username,
+                    password,
+                    source: cloud::SOURCE_LOCAL.to_string(),
+                    ..Default::default()
+                });
+                cfg.save(&data_dir);
+                overlay.refresh(&cfg);
+                (account_rows(&cfg), health_summary(&cfg))
+            };
+            model.set_vec(rows);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_health_status(health.into());
+            }
+            logger::info("已添加账号");
+        });
+    }
+
+    // 删除账号
+    {
+        let config = config.clone();
+        let model = model.clone();
+        let data_dir = data_dir.clone();
+        let ui_weak = ui.as_weak();
+        let overlay = overlay.clone();
+        ui.on_remove_account(move |idx| {
+            let idx = idx as usize;
+            let (rows, health) = {
+                let Ok(mut cfg) = config.lock() else { return };
+                if idx >= cfg.accounts.len() {
+                    return;
+                }
+                cfg.accounts.remove(idx);
+                cfg.save(&data_dir);
+                overlay.refresh(&cfg);
+                (account_rows(&cfg), health_summary(&cfg))
+            };
+            model.set_vec(rows);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_health_status(health.into());
+            }
+            logger::info("已删除账号");
+        });
+    }
+
+    // 登录：后台线程跑 tokio + SeewoAuthService，UI 定时器轮询结果
+    {
+        let config = config.clone();
+        let model = model.clone();
+        let data_dir = data_dir.clone();
+        let ui_weak = ui.as_weak();
+        let overlay = overlay.clone();
+        ui.on_login_account(move |idx| {
+            let idx = idx as usize;
+            let (account_id, username, password) = {
+                let Ok(cfg) = config.lock() else { return };
+                match cfg.accounts.get(idx) {
+                    Some(a) => (a.id.clone(), a.username.clone(), a.password.clone()),
+                    None => return,
+                }
+            };
+            if let Some(mut row) = model.row_data(idx) {
+                row.status = "登录中…".into();
+                model.set_row_data(idx, row);
+            }
+            let (tx, rx) = mpsc::channel::<Result<(String, Option<String>, Option<auth::SeewoUserInfo>), String>>();
+            std::thread::spawn(move || {
+                let result = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(async move {
+                        let mut svc = auth::SeewoAuthService::new();
+                        let r = svc.login_async(&username, &password).await;
+                        if r.success {
+                            let name = r
+                                .user_info
+                                .as_ref()
+                                .map(|u| {
+                                    if !u.nick_name.is_empty() {
+                                        u.nick_name.clone()
+                                    } else if !u.real_name.is_empty() {
+                                        u.real_name.clone()
+                                    } else {
+                                        u.user_name.clone()
+                                    }
+                                })
+                                .unwrap_or_default();
+                            Ok((name, r.token, r.user_info))
+                        } else {
+                            Err(r.error_message
+                                .unwrap_or_else(|| "登录失败".to_string()))
+                        }
+                    }),
+                    Err(e) => Err(format!("运行时创建失败: {e}")),
+                };
+                let _ = tx.send(result);
+            });
+            let timer = Rc::new(Timer::default());
+            let timer_in_cb = timer.clone();
+            let timer_config = config.clone();
+            let timer_model = model.clone();
+            let timer_dir = data_dir.clone();
+            let timer_ui = ui_weak.clone();
+            let timer_overlay = overlay.clone();
+            timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+                match rx.try_recv() {
+                    Err(TryRecvError::Empty) => {}
+                    Ok(Ok((name, token, user_info))) => {
+                        timer_in_cb.stop();
+                        let (rows, health) = {
+                            let Ok(mut cfg) = timer_config.lock() else { return };
+                            if let Some(acc) =
+                                cfg.accounts.iter_mut().find(|a| a.id == account_id)
+                            {
+                                if !name.is_empty() {
+                                    acc.name = name.clone();
+                                }
+                                if let Some(token) = token {
+                                    acc.token = token;
+                                }
+                                if user_info.is_some() {
+                                    acc.user_info = user_info;
+                                }
+                                acc.health_state = "ok".into();
+                                acc.health_message = "登录成功".into();
+                                acc.last_token_exchange_at_utc = Some(chrono::Utc::now());
+                                acc.next_retry_at_utc = None;
+                                acc.transient_failure_count = 0;
+                            }
+                            cfg.save(&timer_dir);
+                            timer_overlay.refresh(&cfg);
+                            (account_rows(&cfg), health_summary(&cfg))
+                        };
+                        timer_model.set_vec(rows);
+                        if let Some(ui) = timer_ui.upgrade() {
+                            ui.set_health_status(health.into());
+                        }
+                        logger::info("登录成功");
+                    }
+                    Ok(Err(e)) => {
+                        timer_in_cb.stop();
+                        if let Some(mut row) = timer_model.row_data(idx) {
+                            let short: String = e.chars().take(40).collect();
+                            row.status = format!("失败: {short}").into();
+                            timer_model.set_row_data(idx, row);
+                        }
+                        logger::warn(&format!("登录失败: {e}"));
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        timer_in_cb.stop();
+                        if let Some(mut row) = timer_model.row_data(idx) {
+                            row.status = "登录线程异常".into();
+                            timer_model.set_row_data(idx, row);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    // 全部续期：后台线程跑一轮保活（force）
+    {
+        let config = config.clone();
+        let model = model.clone();
+        let data_dir = data_dir.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_refresh_all(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_health_status("正在续期…".into());
+            }
+            let (tx, rx) = mpsc::channel::<(usize, usize)>();
+            let thread_config = config.clone();
+            let thread_dir = data_dir.clone();
+            std::thread::spawn(move || {
+                let result = keepalive::run_keepalive(&thread_config, &thread_dir, true, None);
+                let _ = tx.send(result);
+            });
+            let timer = Rc::new(Timer::default());
+            let timer_in_cb = timer.clone();
+            let timer_config = config.clone();
+            let timer_model = model.clone();
+            let timer_ui = ui_weak.clone();
+            timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+                match rx.try_recv() {
+                    Err(TryRecvError::Empty) => {}
+                    Ok((refreshed, failed)) => {
+                        timer_in_cb.stop();
+                        let (rows, health) = {
+                            let Ok(cfg) = timer_config.lock() else { return };
+                            (account_rows(&cfg), health_summary(&cfg))
+                        };
+                        timer_model.set_vec(rows);
+                        if let Some(ui) = timer_ui.upgrade() {
+                            ui.set_health_status(
+                                format!("续期完成：成功 {refreshed} 个，失败 {failed} 个 · {health}")
+                                    .into(),
+                            );
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        timer_in_cb.stop();
+                        if let Some(ui) = timer_ui.upgrade() {
+                            ui.set_health_status("续期线程异常".into());
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    // 关于：打开 GitHub 仓库
+    ui.on_open_github(|| {
+        const REPO_URL: &str = "https://github.com/i5114514kf/SeewoAutoLogin-rs";
+        if !elevation::open_url(REPO_URL) {
+            logger::warn("打开 GitHub 链接失败");
+        }
+    });
+
+    // 云端：保存设置并同步
+    {
+        let config = config.clone();
+        let data_dir = data_dir.clone();
+        let model = model.clone();
+        let ui_weak = ui.as_weak();
+        let overlay = overlay.clone();
+        ui.on_save_cloud_settings(move |url, auto_sync, admin_token| {
+            {
+                let Ok(mut cfg) = config.lock() else { return };
+                cfg.cloud.url = url.trim().to_string();
+                cfg.cloud.auto_sync = auto_sync;
+                cfg.cloud.admin_token = admin_token.trim().to_string();
+                cfg.save(&data_dir);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_cloud_status("设置已保存".into());
+            }
+            start_cloud_sync(
+                config.clone(),
+                model.clone(),
+                data_dir.clone(),
+                ui_weak.clone(),
+                overlay.clone(),
+            );
+        });
+    }
+
+    // 云端：立即同步
+    {
+        let config = config.clone();
+        let data_dir = data_dir.clone();
+        let model = model.clone();
+        let ui_weak = ui.as_weak();
+        let overlay = overlay.clone();
+        ui.on_sync_cloud_now(move || {
+            start_cloud_sync(
+                config.clone(),
+                model.clone(),
+                data_dir.clone(),
+                ui_weak.clone(),
+                overlay.clone(),
+            );
+        });
+    }
+
+    // 云端：上传本地账号到云端池
+    {
+        let config = config.clone();
+        let data_dir = data_dir.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_upload_cloud(move || {
+            let (cloud_cfg, accounts) = {
+                let Ok(mut cfg) = config.lock() else { return };
+                // 上传前先把当前输入框里的地址/令牌落盘
+                if let Some(ui) = ui_weak.upgrade() {
+                    let url = ui.get_cloud_url().to_string();
+                    if !url.trim().is_empty() {
+                        cfg.cloud.url = url.trim().to_string();
+                    }
+                    let token = ui.get_cloud_admin_token().to_string();
+                    cfg.cloud.admin_token = token.trim().to_string();
+                }
+                cfg.save(&data_dir);
+                (cfg.cloud.clone(), cfg.accounts.clone())
+            };
+            if cloud_cfg.url.trim().is_empty() {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_cloud_status("请先填写账号池地址".into());
+                }
+                return;
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_cloud_status("正在上传…".into());
+            }
+            let rx = cloud::spawn_push(cloud_cfg, accounts);
+            let timer = Rc::new(Timer::default());
+            let timer_in_cb = timer.clone();
+            let timer_ui = ui_weak.clone();
+            timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+                match rx.try_recv() {
+                    Err(TryRecvError::Empty) => {}
+                    Ok(Ok(count)) => {
+                        timer_in_cb.stop();
+                        if let Some(ui) = timer_ui.upgrade() {
+                            ui.set_cloud_status(format!("已上传 {count} 个账号到云端池").into());
+                        }
+                        logger::info(&format!("云端账号池上传完成：{count} 个账号"));
+                    }
+                    Ok(Err(e)) => {
+                        timer_in_cb.stop();
+                        if let Some(ui) = timer_ui.upgrade() {
+                            ui.set_cloud_status(format!("上传失败：{e}").into());
+                        }
+                        logger::warn(&format!("云端账号池上传失败: {e}"));
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        timer_in_cb.stop();
+                        if let Some(ui) = timer_ui.upgrade() {
+                            ui.set_cloud_status("上传线程异常退出".into());
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    // 启动时自动同步
+    {
+        let cloud_cfg = config.lock().unwrap().cloud.clone();
+        if cloud_cfg.auto_sync && cloud_cfg.is_configured() {
+            start_cloud_sync(
+                config.clone(),
+                model.clone(),
+                data_dir.clone(),
+                ui.as_weak(),
+                overlay.clone(),
+            );
+        }
+    }
+
+    // 后台保活（20 秒后首轮，之后每 5 分钟）
+    keepalive::start_background(config.clone(), data_dir.clone());
+
+    // 开机自启（管理员优先计划任务，否则 HKCU Run）
+    let autostart_on = autostart::is_enabled_for_current_exe();
+    ui.set_autostart(autostart_on);
+    ui.set_autostart_status(
+        if autostart_on {
+            autostart::describe_state()
+        } else if autostart::is_enabled() {
+            "已启用（指向其他位置，勾选可修正）"
+        } else {
+            "未启用"
+        }
+        .into(),
+    );
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_autostart(move |enabled| {
+            let result = if enabled {
+                autostart::enable()
+            } else {
+                autostart::disable()
+            };
+            if let Err(e) = &result {
+                logger::error(&format!("开机自启设置失败: {e:?}"));
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                let actual = autostart::is_enabled_for_current_exe();
+                ui.set_autostart(actual);
+                ui.set_autostart_status(
+                    if result.is_ok() {
+                        if actual {
+                            autostart::describe_state()
+                        } else {
+                            "已关闭"
+                        }
+                    } else {
+                        "设置失败，详见日志"
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+
+    // 托盘
+    let _tray = match tray::Tray::spawn(tray::TrayConfig {
+        tooltip: "SeewoAutoLogin".into(),
+        icon_path: None,
+        show_overlay_item: true,
+    }) {
+        Ok((tray, rx)) => {
+            let ui_weak = ui.as_weak();
+            let quit_config = config.clone();
+            let quit_dir = data_dir.clone();
+            let tray_ctrl = overlay.ctrl.clone();
+            let tray_dismissed = overlay.dismissed.clone();
+            let tray_overlay_window = overlay_window.as_weak();
+            std::thread::spawn(move || {
+                for ev in rx {
+                    let ui_weak = ui_weak.clone();
+                    let quit_config = quit_config.clone();
+                    let quit_dir = quit_dir.clone();
+                    let tray_ctrl = tray_ctrl.clone();
+                    let tray_dismissed = tray_dismissed.clone();
+                    let tray_overlay_window = tray_overlay_window.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            match ev {
+                                tray::TrayEvent::ShowWindow => {
+                                    let _ = ui.show();
+                                }
+                                tray::TrayEvent::ShowOverlay => {
+                                    if let Some(ctrl) = &tray_ctrl {
+                                        let snap = ctrl.snapshot();
+                                        if snap.visible {
+                                            tray_dismissed.store(true, Ordering::Relaxed);
+                                            ctrl.update_status(overlay::OverlayStatus {
+                                                enabled: snap.enabled,
+                                                dismissed: true,
+                                            });
+                                            if let Some(ov) = tray_overlay_window.upgrade() {
+                                                let _ = ov.hide();
+                                            }
+                                        } else if snap.enabled {
+                                            tray_dismissed.store(false, Ordering::Relaxed);
+                                            ctrl.update_status(overlay::OverlayStatus {
+                                                enabled: true,
+                                                dismissed: false,
+                                            });
+                                            ctrl.refresh();
+                                        }
+                                    }
+                                }
+                                tray::TrayEvent::Exit => {
+                                    // 退出前补一次续期（最多等 12 秒）
+                                    let cfg = quit_config.clone();
+                                    let dir = quit_dir.clone();
+                                    let (tx, rx) = mpsc::channel::<()>();
+                                    std::thread::spawn(move || {
+                                        let _ = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| {
+                                                keepalive::run_keepalive(
+                                                    &cfg, &dir, true, None,
+                                                );
+                                            }),
+                                        );
+                                        let _ = tx.send(());
+                                    });
+                                    let _ = rx.recv_timeout(Duration::from_secs(12));
+                                    let _ = slint::quit_event_loop();
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            Some(tray)
+        }
+        Err(e) => {
+            logger::error(&format!("托盘初始化失败: {e:?}"));
+            None
+        }
+    };
+
+    // SSO 本地网关：希沃白板通过 http://local.id.seewo.com:24300 拉取账号列表并完成快捷登录
+    let _sso_server = {
+        let (login_tx, login_rx) = mpsc::channel::<()>();
+        let login_tx = Arc::new(Mutex::new(login_tx));
+
+        let get_config: sso_server::GetConfigFn = {
+            let config = config.clone();
+            Arc::new(move || config.clone())
+        };
+        let get_visible_accounts: sso_server::GetVisibleAccountsFn = {
+            let config = config.clone();
+            Arc::new(move || {
+                let Ok(cfg) = config.lock() else { return Vec::new() };
+                cfg.accounts.clone()
+            })
+        };
+        let save_config: sso_server::SaveConfigFn = {
+            let config = config.clone();
+            let data_dir = data_dir.clone();
+            Arc::new(move || {
+                let Ok(cfg) = config.lock() else { return };
+                cfg.save(&data_dir);
+            })
+        };
+        let on_login_success: sso_server::OnLoginSuccessFn = {
+            let login_tx = login_tx.clone();
+            Arc::new(move |acc: &mut config::Account| {
+                logger::info(&format!("SSO 登录成功: {}", acc.display_name()));
+                if let Ok(tx) = login_tx.lock() {
+                    let _ = tx.send(());
+                }
+            })
+        };
+        let on_qr_token_validated: sso_server::OnQrTokenValidatedFn =
+            Arc::new(|_acc: &mut config::Account, _token: &str| {});
+        let confirm_stop_easi_agent: sso_server::ConfirmStopFn = Box::new(|pid, path| {
+            logger::info(&format!(
+                "SSO 端口被希沃 EasiAgent 占用（pid={pid}，{path}），结束它以启用快捷登录"
+            ));
+            true
+        });
+
+        // 登录成功事件（SSO 线程）→ UI 线程刷新列表
+        {
+            let config = config.clone();
+            let model = model.clone();
+            let ui_weak = ui.as_weak();
+            let overlay = overlay.clone();
+            let timer = Rc::new(Timer::default());
+            let timer_in_cb = timer.clone();
+            timer.start(TimerMode::Repeated, Duration::from_millis(300), move || {
+                match login_rx.try_recv() {
+                    Err(TryRecvError::Empty) => {}
+                    Ok(()) => {
+                        let (rows, health) = {
+                            let Ok(cfg) = config.lock() else { return };
+                            overlay.refresh(&cfg);
+                            (account_rows(&cfg), health_summary(&cfg))
+                        };
+                        model.set_vec(rows);
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_health_status(health.into());
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        timer_in_cb.stop();
+                    }
+                }
+            });
+        }
+
+        match sso_server::SsoServer::start(sso_server::SsoServerCallbacks {
+            get_config,
+            get_visible_accounts,
+            on_login_success,
+            on_qr_token_validated,
+            save_config,
+            confirm_stop_easi_agent,
+        }) {
+            Ok(server) => {
+                logger::info(&format!("SSO 网关已监听 127.0.0.1:{}", server.port()));
+                Some(server)
+            }
+            Err(e) => {
+                logger::error(&format!("SSO 网关启动失败: {e}"));
+                None
+            }
+        }
+    };
+
+    // 手动关闭主窗口（点 X）：直接退出整个程序，不留托盘后台
+    {
+        let overlay_weak = overlay_window.as_weak();
+        ui.window().on_close_requested(move || {
+            logger::info("用户关闭主窗口，退出程序");
+            if let Some(ov) = overlay_weak.upgrade() {
+                let _ = ov.hide();
+            }
+            let _ = slint::quit_event_loop();
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+
+    let minimized = std::env::args().any(|a| a == "--minimized");
+    if minimized {
+        logger::info("以 --minimized 启动，仅驻留托盘");
+        slint::run_event_loop()
+    } else {
+        logger::info("主窗口已创建");
+        ui.run()
+    }
+}
