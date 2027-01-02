@@ -4,6 +4,7 @@
 
 - 原作者（上游项目）：Pro-Qin — https://github.com/Pro-Qin/SeewoAutoLogin
 - Rust 重写作者：i5114514kf — https://github.com/i5114514kf/SeewoAutoLogin-rs
+- 开源协议：GNU General Public License v3.0（GPL-3.0），见 [LICENSE](LICENSE)
 
 ## 下载
 
@@ -12,7 +13,7 @@
 | 文件 | 说明 |
 |---|---|
 | `SeewoAutoLogin.exe` | 单文件绿色版，双击即用 |
-| `SeewoAutoLogin-Setup-0.1.0.exe` | 安装包：默认安装到当前用户目录 `%LOCALAPPDATA%\Programs\SeewoAutoLogin`，创建开始菜单与桌面快捷方式，可在「设置 → 应用」中卸载；配置文件保存在 `%LOCALAPPDATA%\SeewoAutoLogin\rs`，卸载不会删除 |
+| `SeewoAutoLogin-Setup-0.1.0.exe` | 安装包：默认安装到当前用户目录 `%LOCALAPPDATA%\Programs\SeewoAutoLogin`，创建开始菜单与桌面快捷方式，可选「开机自动启动（最小化到托盘）」，可在「设置 → 应用」中卸载；配置文件保存在 `%LOCALAPPDATA%\SeewoAutoLogin\rs`，卸载不会删除 |
 
 ## 功能
 
@@ -69,3 +70,7 @@ cargo build --release
 输出 `dist\SeewoAutoLogin-Setup-<版本>.exe`。
 
 运行时：首次启动会弹出 UAC 提权请求（SSO 快捷登录需要管理员权限）；「开机自启」在管理员下创建登录触发的最高权限计划任务，开机免 UAC。
+
+## 许可
+
+本项目是 [Pro-Qin/SeewoAutoLogin](https://github.com/Pro-Qin/SeewoAutoLogin) 的衍生作品（Rust 重写），遵循上游相同的 GNU General Public License v3.0（GPL-3.0）开源协议。`LICENSE` 文件为上游仓库的 GPL-3.0 许可证全文；再分发、修改或发布二进制时须遵守 GPL-3.0 的条款（保留版权与许可声明、公开对应源代码等）。
