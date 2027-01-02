@@ -5,6 +5,10 @@
 - 原作者（上游项目）：Pro-Qin — https://github.com/Pro-Qin/SeewoAutoLogin
 - Rust 重写作者：i5114514kf — https://github.com/i5114514kf/SeewoAutoLogin-rs
 
+## 下载
+
+最新版本见 [GitHub Releases](https://github.com/i5114514kf/SeewoAutoLogin-rs/releases)，下载 `SeewoAutoLogin.exe` 直接运行即可（Windows 10/11 x64）。
+
 ## 功能
 
 - 账号管理：添加 / 删除 / 切换账号，密码用 Windows DPAPI 加密保存（`CryptProtectData`），配置原子读写
