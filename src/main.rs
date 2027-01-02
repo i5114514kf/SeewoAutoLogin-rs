@@ -608,7 +608,12 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_save_cloud_settings(move |url, auto_sync, admin_token| {
             {
                 let Ok(mut cfg) = config.lock() else { return };
-                cfg.cloud.url = url.trim().to_string();
+                let url = url.trim();
+                cfg.cloud.url = if url.is_empty() {
+                    cloud::DEFAULT_POOL_URL.to_string()
+                } else {
+                    url.to_string()
+                };
                 cfg.cloud.auto_sync = auto_sync;
                 cfg.cloud.admin_token = admin_token.trim().to_string();
                 cfg.save(&data_dir);
@@ -655,8 +660,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 // 上传前先把当前输入框里的地址/令牌落盘
                 if let Some(ui) = ui_weak.upgrade() {
                     let url = ui.get_cloud_url().to_string();
-                    if !url.trim().is_empty() {
-                        cfg.cloud.url = url.trim().to_string();
+                    let url = url.trim();
+                    if !url.is_empty() {
+                        cfg.cloud.url = url.to_string();
                     }
                     let token = ui.get_cloud_admin_token().to_string();
                     cfg.cloud.admin_token = token.trim().to_string();
@@ -920,18 +926,11 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     };
 
-    // 手动关闭主窗口（点 X）：直接退出整个程序，不留托盘后台
-    {
-        let overlay_weak = overlay_window.as_weak();
-        ui.window().on_close_requested(move || {
-            logger::info("用户关闭主窗口，退出程序");
-            if let Some(ov) = overlay_weak.upgrade() {
-                let _ = ov.hide();
-            }
-            let _ = slint::quit_event_loop();
-            slint::CloseRequestResponse::HideWindow
-        });
-    }
+    // 手动关闭主窗口（点 X）：只隐藏到托盘，程序继续后台运行；退出只能走托盘菜单「退出」
+    ui.window().on_close_requested(|| {
+        logger::info("用户点击 X 关闭主窗口，已隐藏到托盘继续后台运行");
+        slint::CloseRequestResponse::HideWindow
+    });
 
     let minimized = std::env::args().any(|a| a == "--minimized");
     if minimized {

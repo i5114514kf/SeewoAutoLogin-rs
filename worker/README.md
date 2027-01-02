@@ -77,7 +77,7 @@ curl -X POST "https://seewo-auto-login-pool.<子域>.workers.dev/api/pool" \
 }
 ```
 
-客户端在设置里填 `https://seewo-auto-login-pool.<子域>.workers.dev/api/pool` 即可拉取。
+客户端默认地址已写死为 `https://seewo.510902.xyz/api/pool`（自定义域名，设置页仍可修改）；自建别的部署时，在设置里填 `https://<你的 Worker 域名>/api/pool` 即可拉取。
 
 ## 改用 S3 / R2 存储
 

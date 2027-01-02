@@ -49,6 +49,9 @@ fn default_pool_version() -> u32 {
     POOL_VERSION
 }
 
+/// 默认云端账号池地址（自定义域名，写死为默认值；客户端设置里仍可修改）。
+pub const DEFAULT_POOL_URL: &str = "https://seewo.510902.xyz/api/pool";
+
 /// 云端账号池配置，持久化在 config.json 的 `cloud` 字段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -67,7 +70,7 @@ pub struct CloudConfig {
 impl Default for CloudConfig {
     fn default() -> Self {
         Self {
-            url: String::new(),
+            url: DEFAULT_POOL_URL.to_string(),
             auto_sync: false,
             last_sync: None,
             admin_token: String::new(),
@@ -560,12 +563,13 @@ mod tests {
     #[test]
     fn cloud_config_defaults() {
         let cfg = CloudConfig::default();
-        assert!(cfg.url.is_empty());
+        assert_eq!(cfg.url, DEFAULT_POOL_URL);
+        assert_eq!(cfg.url, "https://seewo.510902.xyz/api/pool");
+        assert!(cfg.is_configured());
         assert!(!cfg.auto_sync);
         assert!(cfg.last_sync.is_none());
-        assert!(!cfg.is_configured());
 
-        // 字段缺失时都能用默认值补齐
+        // 字段缺失时都能用默认值补齐（默认地址即写死的自定义域名）
         let from_empty: CloudConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty, cfg);
         let partial: CloudConfig =

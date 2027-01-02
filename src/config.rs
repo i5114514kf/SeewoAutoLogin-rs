@@ -153,6 +153,11 @@ impl Config {
                         migrated = true;
                     }
                 }
+                // 迁移：旧配置未填账号池地址时，写入写死的默认云端地址
+                if cfg.cloud.url.trim().is_empty() {
+                    cfg.cloud.url = crate::cloud::DEFAULT_POOL_URL.to_string();
+                    migrated = true;
+                }
                 // 迁移：明文密码/令牌落盘为 DPAPI 密文
                 if migrated {
                     cfg.save(dir);
