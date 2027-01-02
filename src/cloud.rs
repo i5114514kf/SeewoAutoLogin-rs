@@ -49,8 +49,10 @@ fn default_pool_version() -> u32 {
     POOL_VERSION
 }
 
-/// 默认云端账号池地址（自定义域名，写死为默认值；客户端设置里仍可修改）。
+/// 默认云端账号池地址（自定义域名，写死为默认值；界面上不再提供修改入口）。
 pub const DEFAULT_POOL_URL: &str = "https://seewo.510902.xyz/api/pool";
+/// 默认管理令牌（界面不再提供令牌输入框，上传时默认使用它）。
+pub const DEFAULT_ADMIN_TOKEN: &str = "c9b3084bb9276670a9b5fb97e9f07b65a6a5cc0b39212e21";
 
 /// 云端账号池配置，持久化在 config.json 的 `cloud` 字段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +75,7 @@ impl Default for CloudConfig {
             url: DEFAULT_POOL_URL.to_string(),
             auto_sync: false,
             last_sync: None,
-            admin_token: String::new(),
+            admin_token: DEFAULT_ADMIN_TOKEN.to_string(),
         }
     }
 }
@@ -250,12 +252,13 @@ pub fn merge_accounts(local: &mut Vec<Account>, pool: &CloudPool) -> MergeReport
         let name = if cloud.name.trim().is_empty() {
             username.to_string()
         } else {
-            cloud.name.clone()
+            cloud.name.trim().to_string()
         };
 
         local.push(Account {
             id,
-            name,
+            name: name.clone(),
+            remark: name,
             username: username.to_string(),
             password: cloud.password.clone(),
             source: SOURCE_CLOUD.to_string(),
@@ -445,6 +448,21 @@ pub async fn push_pool(cfg: &CloudConfig, accounts: &[Account]) -> Result<usize,
         accounts: Vec<PushAccount>,
     }
 
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .user_agent(concat!("SeewoAutoLogin/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))?;
+
+    // 先读取云端现有账号池，与本地待上传账号按 username 合并：本地优先更新，云端已有但本地没有的保留不删。
+    let existing = match client.get(&endpoint).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let text = resp.text().await.unwrap_or_default();
+            CloudPool::parse(&text).map(|p| p.accounts).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+
     let mut seen = HashSet::new();
     let mut items = Vec::new();
     for acc in accounts {
@@ -455,22 +473,37 @@ pub async fn push_pool(cfg: &CloudConfig, accounts: &[Account]) -> Result<usize,
         if !seen.insert(username.to_string()) {
             continue;
         }
+        let name = if !acc.remark.trim().is_empty() {
+            acc.remark.trim().to_string()
+        } else if !acc.name.trim().is_empty() {
+            acc.name.trim().to_string()
+        } else {
+            username.to_string()
+        };
         items.push(PushAccount {
-            name: acc.name.trim().to_string(),
+            name,
             username: username.to_string(),
             password: acc.password.clone(),
         });
     }
-    let count = items.len();
-    if count == 0 {
+    if items.is_empty() {
         return Err("没有可上传的有效账号".to_string());
     }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        .user_agent(concat!("SeewoAutoLogin/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))?;
+    for cloud in existing {
+        let username = cloud.username.trim();
+        if username.is_empty() || cloud.password.is_empty() {
+            continue;
+        }
+        if !seen.insert(username.to_string()) {
+            continue;
+        }
+        items.push(PushAccount {
+            name: cloud.name.trim().to_string(),
+            username: username.to_string(),
+            password: cloud.password.clone(),
+        });
+    }
+    let count = items.len();
 
     let mut req = client
         .put(&endpoint)

@@ -99,15 +99,38 @@ fn status_text(a: &config::Account) -> String {
     }
 }
 
+fn status_kind(a: &config::Account) -> &'static str {
+    match a.health_state.as_str() {
+        "ok" => "ok",
+        "warn" => "warn",
+        "bad" => "bad",
+        _ => "idle",
+    }
+}
+
+/// 账号头像用的首字符（备注优先，取第一个字符并转大写）。
+fn initial_of(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_string())
+}
+
 fn account_rows(cfg: &config::Config) -> Vec<AccountRow> {
     cfg.accounts
         .iter()
-        .map(|a| AccountRow {
-            id: a.id.clone().into(),
-            name: a.display_name().into(),
-            username: a.username.clone().into(),
-            status: status_text(a).into(),
-            source: a.source.clone().into(),
+        .map(|a| {
+            let name = a.display_name();
+            AccountRow {
+                id: a.id.clone().into(),
+                initial: initial_of(&name).into(),
+                name: name.into(),
+                username: a.masked_contact().into(),
+                status: status_text(a).into(),
+                source: a.source.clone().into(),
+                status_kind: status_kind(a).into(),
+            }
         })
         .collect()
 }
@@ -133,85 +156,128 @@ fn health_summary(cfg: &config::Config) -> String {
     msg
 }
 
-/// 后台线程拉取云端账号池，UI 线程用 100ms 定时器轮询结果后合并。
-fn start_cloud_sync(
+/// 把 RFC3339 时间戳格式化成界面友好的「YYYY-MM-DD HH:MM」。
+fn format_sync_time(raw: &str) -> String {
+    raw.trim()
+        .replace('T', " ")
+        .chars()
+        .take(16)
+        .collect()
+}
+
+/// 刷新云端选择弹窗的「已选 N 个」计数。
+fn update_pool_selection_ui(pool_model: &VecModel<PoolRow>, ui: &slint::Weak<MainWindow>) {
+    let mut count = 0usize;
+    for i in 0..pool_model.row_count() {
+        if pool_model
+            .row_data(i)
+            .map(|r| r.selected)
+            .unwrap_or(false)
+        {
+            count += 1;
+        }
+    }
+    if let Some(ui) = ui.upgrade() {
+        ui.set_pool_selected_count(count as i32);
+        ui.set_pool_selected_text(format!("已选 {count} 个").into());
+    }
+}
+
+/// 后台线程拉取云端账号池 → 在 UI 线程填入选择弹窗（不自动合并到本地）。
+fn start_pool_fetch(
     config: Arc<Mutex<config::Config>>,
-    model: Rc<VecModel<AccountRow>>,
+    pool_model: Rc<VecModel<PoolRow>>,
+    pool_data: Arc<Mutex<Vec<cloud::CloudAccount>>>,
     data_dir: PathBuf,
     ui: slint::Weak<MainWindow>,
-    overlay: OverlayUi,
 ) {
     let cloud_cfg = {
-        let Ok(cfg) = config.lock() else { return };
+        let Ok(mut cfg) = config.lock() else { return };
+        if cfg.cloud.url.trim().is_empty() {
+            cfg.cloud.url = cloud::DEFAULT_POOL_URL.to_string();
+        }
         cfg.cloud.clone()
     };
-    if !cloud_cfg.is_configured() {
+    if cloud_cfg.endpoint().is_empty() {
         if let Some(ui) = ui.upgrade() {
-            ui.set_cloud_status("未填写账号池地址".into());
+            ui.set_cloud_status("账号池地址未配置".into());
         }
         return;
+    }
+    if let Some(ui) = ui.upgrade() {
+        ui.set_cloud_status("正在获取账号池…".into());
+        ui.set_pool_loading(true);
     }
     let rx = cloud::spawn_sync(cloud_cfg);
     let timer = Rc::new(Timer::default());
     let timer_in_cb = timer.clone();
-    let timer_overlay = overlay;
     timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
         match rx.try_recv() {
             Err(TryRecvError::Empty) => {}
             Ok(Ok(sync)) => {
                 timer_in_cb.stop();
-                let report = {
-                    let Ok(mut cfg) = config.lock() else { return };
-                    let report = cloud::merge_accounts(&mut cfg.accounts, &sync.pool);
-                    if !sync.from_cache {
+                let rows: Vec<PoolRow> = sync
+                    .pool
+                    .accounts
+                    .iter()
+                    .map(|a| {
+                        let name = if a.name.trim().is_empty() {
+                            a.username.clone()
+                        } else {
+                            a.name.trim().to_string()
+                        };
+                        PoolRow {
+                            name: name.into(),
+                            username: config::mask_contact(&a.username).into(),
+                            selected: false,
+                        }
+                    })
+                    .collect();
+                let count = rows.len();
+                if let Ok(mut data) = pool_data.lock() {
+                    *data = sync.pool.accounts.clone();
+                }
+                pool_model.set_vec(rows);
+                let mut note = String::new();
+                if !sync.from_cache {
+                    if let Ok(mut cfg) = config.lock() {
                         cfg.cloud.stamp_last_sync();
-                    }
-                    cfg.save(&data_dir);
-                    timer_overlay.refresh(&cfg);
-                    report
-                };
-                let (rows, health, last) = {
-                    let Ok(cfg) = config.lock() else { return };
-                    (
-                        account_rows(&cfg),
-                        health_summary(&cfg),
-                        cfg.cloud
-                            .last_sync
-                            .clone()
-                            .map(|t| format!("上次同步：{t}"))
-                            .unwrap_or_default(),
-                    )
-                };
-                model.set_vec(rows);
-                if let Some(ui) = ui.upgrade() {
-                    let mut msg = format!(
-                        "已同步：云端 {} 个，新增 {}，本地已有跳过 {}",
-                        sync.pool.accounts.len(),
-                        report.added,
-                        report.skipped_existing
-                    );
-                    if sync.from_cache {
-                        if let Some(err) = &sync.network_error {
-                            msg.push_str(&format!("（网络失败，使用本地缓存：{err}）"));
+                        cfg.save(&data_dir);
+                        if let Some(ui) = ui.upgrade() {
+                            ui.set_cloud_last_sync(
+                                format!(
+                                    "上次刷新：{}",
+                                    format_sync_time(&cfg.cloud.last_sync.clone().unwrap_or_default())
+                                )
+                                .into(),
+                            );
                         }
                     }
-                    ui.set_cloud_status(msg.into());
-                    ui.set_cloud_last_sync(last.into());
-                    ui.set_health_status(health.into());
+                } else if let Some(err) = &sync.network_error {
+                    note = format!("（网络失败，显示本地缓存：{err}）");
                 }
-                logger::info("云端账号同步完成");
+                if let Some(ui) = ui.upgrade() {
+                    ui.set_pool_loading(false);
+                    ui.set_pool_visible(true);
+                    ui.set_pool_selected_count(0);
+                    ui.set_pool_selected_text("已选 0 个".into());
+                    ui.set_cloud_status(format!("账号池共 {count} 个账号{note}").into());
+                }
+                logger::info(&format!("云端账号池已拉取：{count} 个账号"));
             }
             Ok(Err(e)) => {
                 timer_in_cb.stop();
                 if let Some(ui) = ui.upgrade() {
-                    ui.set_cloud_status(format!("同步失败：{e}").into());
+                    ui.set_pool_loading(false);
+                    ui.set_cloud_status(format!("获取账号池失败：{e}").into());
                 }
-                logger::warn(&format!("云端账号同步失败: {e}"));
+                logger::warn(&format!("云端账号池拉取失败: {e}"));
             }
             Err(TryRecvError::Disconnected) => {
                 timer_in_cb.stop();
                 if let Some(ui) = ui.upgrade() {
-                    ui.set_cloud_status("同步线程异常退出".into());
+                    ui.set_pool_loading(false);
+                    ui.set_cloud_status("账号池线程异常退出".into());
                 }
             }
         }
@@ -242,24 +308,20 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     ui.set_accounts(ModelRc::from(model.clone()));
 
-    // 回填云端设置与健康状态
+    let pool_model = Rc::new(VecModel::<PoolRow>::from(Vec::<PoolRow>::new()));
+    let pool_data: Arc<Mutex<Vec<cloud::CloudAccount>>> = Arc::new(Mutex::new(Vec::new()));
+    ui.set_pool_rows(ModelRc::from(pool_model.clone()));
+    ui.set_pool_selected_text("".into());
+
+    // 回填云端状态与健康状态（账号池地址/令牌不再在界面展示）
     {
         let cfg = config.lock().unwrap();
-        ui.set_cloud_url(cfg.cloud.url.clone().into());
-        ui.set_cloud_admin_token(cfg.cloud.admin_token.clone().into());
-        ui.set_cloud_auto_sync(cfg.cloud.auto_sync);
-        ui.set_cloud_status(
-            if cfg.cloud.url.trim().is_empty() {
-                "未配置云端账号池".into()
-            } else {
-                "未同步".into()
-            },
-        );
+        ui.set_cloud_status("点击「刷新账号池」，从云端池挑选要添加的账号".into());
         ui.set_cloud_last_sync(
             cfg.cloud
                 .last_sync
                 .as_ref()
-                .map(|t| format!("上次同步：{t}"))
+                .map(|t| format!("上次刷新：{}", format_sync_time(t)))
                 .unwrap_or_default()
                 .into(),
         );
@@ -361,25 +423,32 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // 添加账号
+    // 添加账号（备注 / 希沃账号 / 密码）
     {
         let config = config.clone();
         let model = model.clone();
         let data_dir = data_dir.clone();
         let ui_weak = ui.as_weak();
         let overlay = overlay.clone();
-        ui.on_add_account(move |username, password| {
-            let username = username.to_string();
+        ui.on_add_account(move |remark, username, password| {
+            let remark = remark.trim().to_string();
+            let username = username.trim().to_string();
             let password = password.to_string();
-            if username.trim().is_empty() {
+            if username.is_empty() {
                 return;
             }
             let (rows, health) = {
                 let Ok(mut cfg) = config.lock() else { return };
+                let display = if remark.is_empty() {
+                    username.clone()
+                } else {
+                    remark.clone()
+                };
                 let id = format!("acc-{}", chrono::Utc::now().timestamp_millis());
                 cfg.accounts.push(config::Account {
                     id,
-                    name: username.clone(),
+                    name: display.clone(),
+                    remark,
                     username,
                     password,
                     source: cloud::SOURCE_LOCAL.to_string(),
@@ -387,13 +456,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
                 cfg.save(&data_dir);
                 overlay.refresh(&cfg);
+                logger::info(&format!("已添加账号：{display}"));
                 (account_rows(&cfg), health_summary(&cfg))
             };
             model.set_vec(rows);
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_health_status(health.into());
             }
-            logger::info("已添加账号");
         });
     }
 
@@ -442,9 +511,11 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             if let Some(mut row) = model.row_data(idx) {
                 row.status = "登录中…".into();
+                row.status_kind = "warn".into();
                 model.set_row_data(idx, row);
             }
-            let (tx, rx) = mpsc::channel::<Result<(String, Option<String>, Option<auth::SeewoUserInfo>), String>>();
+            let (tx, rx) =
+                mpsc::channel::<Result<(String, Option<String>, Option<auth::SeewoUserInfo>), String>>();
             std::thread::spawn(move || {
                 let result = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -469,8 +540,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 .unwrap_or_default();
                             Ok((name, r.token, r.user_info))
                         } else {
-                            Err(r.error_message
-                                .unwrap_or_else(|| "登录失败".to_string()))
+                            Err(r.error_message.unwrap_or_else(|| "登录失败".to_string()))
                         }
                     }),
                     Err(e) => Err(format!("运行时创建失败: {e}")),
@@ -491,8 +561,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         timer_in_cb.stop();
                         let (rows, health) = {
                             let Ok(mut cfg) = timer_config.lock() else { return };
-                            if let Some(acc) =
-                                cfg.accounts.iter_mut().find(|a| a.id == account_id)
+                            if let Some(acc) = cfg.accounts.iter_mut().find(|a| a.id == account_id)
                             {
                                 if !name.is_empty() {
                                     acc.name = name.clone();
@@ -524,6 +593,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         if let Some(mut row) = timer_model.row_data(idx) {
                             let short: String = e.chars().take(40).collect();
                             row.status = format!("失败: {short}").into();
+                            row.status_kind = "bad".into();
                             timer_model.set_row_data(idx, row);
                         }
                         logger::warn(&format!("登录失败: {e}"));
@@ -532,6 +602,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         timer_in_cb.stop();
                         if let Some(mut row) = timer_model.row_data(idx) {
                             row.status = "登录线程异常".into();
+                            row.status_kind = "bad".into();
                             timer_model.set_row_data(idx, row);
                         }
                     }
@@ -590,89 +661,150 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // 关于：打开 GitHub 仓库
+    // 关于：打开 GitHub 仓库与个人主页
     ui.on_open_github(|| {
         const REPO_URL: &str = "https://github.com/i5114514kf/SeewoAutoLogin-rs";
         if !elevation::open_url(REPO_URL) {
             logger::warn("打开 GitHub 链接失败");
         }
     });
+    ui.on_open_homepage(|| {
+        const HOME_URL: &str = "https://www.510904.xyz";
+        if !elevation::open_url(HOME_URL) {
+            logger::warn("打开个人主页链接失败");
+        }
+    });
 
-    // 云端：保存设置并同步
+    // 云端：刷新账号池 → 弹出选择窗口
     {
         let config = config.clone();
+        let pool_model = pool_model.clone();
+        let pool_data = pool_data.clone();
         let data_dir = data_dir.clone();
-        let model = model.clone();
         let ui_weak = ui.as_weak();
-        let overlay = overlay.clone();
-        ui.on_save_cloud_settings(move |url, auto_sync, admin_token| {
-            {
-                let Ok(mut cfg) = config.lock() else { return };
-                let url = url.trim();
-                cfg.cloud.url = if url.is_empty() {
-                    cloud::DEFAULT_POOL_URL.to_string()
-                } else {
-                    url.to_string()
-                };
-                cfg.cloud.auto_sync = auto_sync;
-                cfg.cloud.admin_token = admin_token.trim().to_string();
-                cfg.save(&data_dir);
-            }
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_cloud_status("设置已保存".into());
-            }
-            start_cloud_sync(
+        ui.on_fetch_pool(move || {
+            start_pool_fetch(
                 config.clone(),
-                model.clone(),
+                pool_model.clone(),
+                pool_data.clone(),
                 data_dir.clone(),
                 ui_weak.clone(),
-                overlay.clone(),
             );
         });
     }
 
-    // 云端：立即同步
+    // 云端：关闭选择窗口
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_close_pool(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_pool_visible(false);
+            }
+        });
+    }
+
+    // 云端：勾选 / 取消某个账号
+    {
+        let pool_model = pool_model.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_pool(move |idx| {
+            let idx = idx.max(0) as usize;
+            if let Some(mut row) = pool_model.row_data(idx) {
+                row.selected = !row.selected;
+                pool_model.set_row_data(idx, row);
+                update_pool_selection_ui(&pool_model, &ui_weak);
+            }
+        });
+    }
+
+    // 云端：全选 / 清空
+    {
+        let pool_model = pool_model.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_set_all_pool_selected(move |enable| {
+            let count = pool_model.row_count();
+            for i in 0..count {
+                if let Some(mut row) = pool_model.row_data(i) {
+                    if row.selected != enable {
+                        row.selected = enable;
+                        pool_model.set_row_data(i, row);
+                    }
+                }
+            }
+            update_pool_selection_ui(&pool_model, &ui_weak);
+        });
+    }
+
+    // 云端：把勾选的账号添加到本地
     {
         let config = config.clone();
         let data_dir = data_dir.clone();
         let model = model.clone();
         let ui_weak = ui.as_weak();
         let overlay = overlay.clone();
-        ui.on_sync_cloud_now(move || {
-            start_cloud_sync(
-                config.clone(),
-                model.clone(),
-                data_dir.clone(),
-                ui_weak.clone(),
-                overlay.clone(),
-            );
+        let pool_model = pool_model.clone();
+        let pool_data = pool_data.clone();
+        ui.on_add_selected_pool(move || {
+            let selected: Vec<cloud::CloudAccount> = {
+                let Ok(data) = pool_data.lock() else { return };
+                let count = pool_model.row_count();
+                let mut out = Vec::new();
+                for i in 0..count {
+                    if let Some(row) = pool_model.row_data(i) {
+                        if row.selected {
+                            if let Some(acc) = data.get(i) {
+                                out.push(acc.clone());
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            if selected.is_empty() {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_cloud_status("请先勾选要添加的账号".into());
+                }
+                return;
+            }
+            let selected_count = selected.len();
+            let (rows, health, msg) = {
+                let Ok(mut cfg) = config.lock() else { return };
+                let pool = cloud::CloudPool {
+                    version: cloud::POOL_VERSION,
+                    updated_at: None,
+                    accounts: selected,
+                };
+                let report = cloud::merge_accounts(&mut cfg.accounts, &pool);
+                cfg.save(&data_dir);
+                overlay.refresh(&cfg);
+                let msg = format!(
+                    "已添加 {} 个账号，跳过已存在 {} 个",
+                    report.added, report.skipped_existing
+                );
+                (account_rows(&cfg), health_summary(&cfg), msg)
+            };
+            model.set_vec(rows);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_health_status(health.into());
+                ui.set_cloud_status(msg.into());
+                ui.set_pool_visible(false);
+            }
+            logger::info(&format!("从云端账号池选择添加 {selected_count} 个账号"));
         });
     }
 
     // 云端：上传本地账号到云端池
     {
         let config = config.clone();
-        let data_dir = data_dir.clone();
         let ui_weak = ui.as_weak();
         ui.on_upload_cloud(move || {
             let (cloud_cfg, accounts) = {
-                let Ok(mut cfg) = config.lock() else { return };
-                // 上传前先把当前输入框里的地址/令牌落盘
-                if let Some(ui) = ui_weak.upgrade() {
-                    let url = ui.get_cloud_url().to_string();
-                    let url = url.trim();
-                    if !url.is_empty() {
-                        cfg.cloud.url = url.to_string();
-                    }
-                    let token = ui.get_cloud_admin_token().to_string();
-                    cfg.cloud.admin_token = token.trim().to_string();
-                }
-                cfg.save(&data_dir);
+                let Ok(cfg) = config.lock() else { return };
                 (cfg.cloud.clone(), cfg.accounts.clone())
             };
-            if cloud_cfg.url.trim().is_empty() {
+            if cloud_cfg.endpoint().is_empty() {
                 if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_cloud_status("请先填写账号池地址".into());
+                    ui.set_cloud_status("账号池地址未配置".into());
                 }
                 return;
             }
@@ -689,9 +821,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ok(Ok(count)) => {
                         timer_in_cb.stop();
                         if let Some(ui) = timer_ui.upgrade() {
-                            ui.set_cloud_status(format!("已上传 {count} 个账号到云端池").into());
+                            ui.set_cloud_status(
+                                format!("上传完成，云端池现共 {count} 个账号").into(),
+                            );
                         }
-                        logger::info(&format!("云端账号池上传完成：{count} 个账号"));
+                        logger::info(&format!("云端账号池上传完成：合并后共 {count} 个账号"));
                     }
                     Ok(Err(e)) => {
                         timer_in_cb.stop();
@@ -709,20 +843,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
         });
-    }
-
-    // 启动时自动同步
-    {
-        let cloud_cfg = config.lock().unwrap().cloud.clone();
-        if cloud_cfg.auto_sync && cloud_cfg.is_configured() {
-            start_cloud_sync(
-                config.clone(),
-                model.clone(),
-                data_dir.clone(),
-                ui.as_weak(),
-                overlay.clone(),
-            );
-        }
     }
 
     // 后台保活（20 秒后首轮，之后每 5 分钟）
