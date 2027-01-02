@@ -69,7 +69,20 @@ pub fn try_elevate() -> bool {
     };
     let file = wide(&exe.to_string_lossy());
     let operation = wide("runas");
-    let params = wide("--elevated");
+    // 保留原有参数（例如 --minimized），并去掉旧的 --elevated 后追加一个
+    let mut args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--elevated")
+        .map(|a| {
+            if a.contains(' ') || a.contains('"') {
+                format!("\"{}\"", a.replace('"', "\\\""))
+            } else {
+                a
+            }
+        })
+        .collect();
+    args.push("--elevated".to_string());
+    let params = wide(&args.join(" "));
     let result = unsafe {
         ShellExecuteW(
             0,

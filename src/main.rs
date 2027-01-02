@@ -12,6 +12,7 @@ mod logger;
 mod overlay;
 mod qr;
 mod seewo;
+mod single_instance;
 mod sso;
 mod sso_server;
 mod tray;
@@ -38,6 +39,24 @@ fn window_hwnd(window: &slint::Window) -> Option<isize> {
 
 fn hwnd_of(ui: &MainWindow) -> Option<isize> {
     window_hwnd(ui.window())
+}
+
+/// 把主窗口从隐藏（托盘）/最小化状态恢复并拉到前台。
+/// 单实例第二次启动通知、托盘「显示主窗口」共用。
+fn show_main_window(ui: &MainWindow) {
+    let _ = ui.show();
+    ui.window().set_minimized(false);
+    if let Some(hwnd) = hwnd_of(ui) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+            fn SetForegroundWindow(hwnd: isize) -> i32;
+        }
+        unsafe {
+            ShowWindow(hwnd, 9); // SW_RESTORE
+            SetForegroundWindow(hwnd);
+        }
+    }
 }
 
 /// 向窗口发 WM_CLOSE（切换账号后关闭希沃主窗口，随后由线程重新拉起）。
@@ -291,16 +310,44 @@ fn main() -> Result<(), slint::PlatformError> {
     logger::init(&data_dir);
     logger::info("SeewoAutoLogin (Rust) 启动");
 
+    let args: Vec<String> = std::env::args().collect();
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+
+    // 单实例：已有进程在跑时通知它显示主窗口后退出，避免多开
+    let mut instance = match single_instance::acquire() {
+        single_instance::Acquire::Primary(p) => Some(p),
+        single_instance::Acquire::AlreadyRunning => {
+            if start_minimized {
+                logger::info("已有实例在运行，本次为 --minimized 启动，直接退出");
+            } else {
+                logger::info("检测到已有实例在运行，通知其显示主窗口");
+                single_instance::activate_existing();
+            }
+            return Ok(());
+        }
+    };
+
     // 管理员权限：SSO 快捷登录需要 hosts 映射与本地网关
     if !elevation::is_admin() {
-        if std::env::args().any(|a| a == "--elevated") {
+        if args.iter().any(|a| a == "--elevated") {
             logger::warn("提权重启后仍未获得管理员权限，以降级模式运行");
         } else {
             logger::info("非管理员权限，请求 UAC 提权重启");
+            // 先释放单实例锁，避免提权重启的新进程把自己当成第二实例
+            drop(instance.take());
             if elevation::try_elevate() {
                 return Ok(());
             }
             logger::warn("用户取消 UAC 或提权失败，以降级模式继续运行（SSO 快捷登录可能失效）");
+            instance = match single_instance::acquire() {
+                single_instance::Acquire::Primary(p) => Some(p),
+                single_instance::Acquire::AlreadyRunning => {
+                    if !start_minimized {
+                        single_instance::activate_existing();
+                    }
+                    return Ok(());
+                }
+            };
         }
     }
 
@@ -309,6 +356,28 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ui = MainWindow::new()?;
     ui.set_accounts(ModelRc::from(model.clone()));
+
+    // 单实例通知：第二个进程发来「显示主窗口」信号时，把窗口从托盘/最小化恢复并拉到前台
+    if let Some(p) = instance.as_ref() {
+        let ui_weak = ui.as_weak();
+        p.spawn_show_listener(move || {
+            let weak = ui_weak.clone();
+            // 事件循环可能还没启动，invoke 失败就短暂重试
+            for _ in 0..50 {
+                let weak_inner = weak.clone();
+                if slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak_inner.upgrade() {
+                        show_main_window(&ui);
+                    }
+                })
+                .is_ok()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
 
     let pool_model = Rc::new(VecModel::<PoolRow>::from(Vec::<PoolRow>::new()));
     let pool_data: Arc<Mutex<Vec<cloud::CloudAccount>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1015,7 +1084,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         if let Some(ui) = ui_weak.upgrade() {
                             match ev {
                                 tray::TrayEvent::ShowWindow => {
-                                    let _ = ui.show();
+                                    show_main_window(&ui);
                                 }
                                 tray::TrayEvent::ShowOverlay => {
                                     if let Some(ctrl) = &tray_ctrl {
@@ -1162,10 +1231,9 @@ fn main() -> Result<(), slint::PlatformError> {
         slint::CloseRequestResponse::HideWindow
     });
 
-    let minimized = std::env::args().any(|a| a == "--minimized");
     // 必须用 run_event_loop_until_quit：默认 run_event_loop/ui.run() 会在最后一个窗口隐藏时退出事件循环，
     // 导致点 X 隐藏到托盘后进程直接退出。托盘是自绘 Win32 图标，Slint 感知不到，不能依赖它保活。
-    if minimized {
+    if start_minimized {
         logger::info("以 --minimized 启动，仅驻留托盘");
         slint::run_event_loop_until_quit()
     } else {
