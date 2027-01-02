@@ -7,7 +7,12 @@
 
 ## 下载
 
-最新版本见 [GitHub Releases](https://github.com/i5114514kf/SeewoAutoLogin-rs/releases)，下载 `SeewoAutoLogin.exe` 直接运行即可（Windows 10/11 x64）。
+最新版本见 [GitHub Releases](https://github.com/i5114514kf/SeewoAutoLogin-rs/releases)（Windows 10/11 x64），提供两个版本：
+
+| 文件 | 说明 |
+|---|---|
+| `SeewoAutoLogin.exe` | 单文件绿色版，双击即用 |
+| `SeewoAutoLogin-Setup-0.1.0.exe` | 安装包：默认安装到当前用户目录 `%LOCALAPPDATA%\Programs\SeewoAutoLogin`，创建开始菜单与桌面快捷方式，可在「设置 → 应用」中卸载；配置文件保存在 `%LOCALAPPDATA%\SeewoAutoLogin\rs`，卸载不会删除 |
 
 ## 功能
 
@@ -43,6 +48,7 @@
 | `src/logger.rs` | 日志（`%LOCALAPPDATA%\SeewoAutoLogin\rs\Logs\app.log`） |
 | `res/app.rc` | 图标与版本信息资源 |
 | `worker/` | 云端账号池（Cloudflare Workers + KV，见 `worker/README.md`） |
+| `installer/` | Inno Setup 安装包脚本（`setup.iss` + 简体中文语言文件） |
 
 ## 构建
 
@@ -53,5 +59,13 @@ cargo build --release
 ```
 
 产物：`target\release\SeewoAutoLogin.exe`（已嵌入图标与版本信息；`Cargo.toml` 的 release profile 开启 LTO、`codegen-units = 1`、`panic = "abort"`、`strip = true`）。
+
+安装包：安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 后，把 `dist\SeewoAutoLogin.exe` 就位，再执行：
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\setup.iss
+```
+
+输出 `dist\SeewoAutoLogin-Setup-<版本>.exe`。
 
 运行时：首次启动会弹出 UAC 提权请求（SSO 快捷登录需要管理员权限）；「开机自启」在管理员下创建登录触发的最高权限计划任务，开机免 UAC。
