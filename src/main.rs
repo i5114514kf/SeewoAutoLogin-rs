@@ -940,11 +940,16 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let minimized = std::env::args().any(|a| a == "--minimized");
+    // 必须用 run_event_loop_until_quit：默认 run_event_loop/ui.run() 会在最后一个窗口隐藏时退出事件循环，
+    // 导致点 X 隐藏到托盘后进程直接退出。托盘是自绘 Win32 图标，Slint 感知不到，不能依赖它保活。
     if minimized {
         logger::info("以 --minimized 启动，仅驻留托盘");
-        slint::run_event_loop()
+        slint::run_event_loop_until_quit()
     } else {
         logger::info("主窗口已创建");
-        ui.run()
+        ui.show()?;
+        let result = slint::run_event_loop_until_quit();
+        let _ = ui.hide();
+        result
     }
 }
