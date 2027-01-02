@@ -926,9 +926,16 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     };
 
-    // 手动关闭主窗口（点 X）：只隐藏到托盘，程序继续后台运行；退出只能走托盘菜单「退出」
-    ui.window().on_close_requested(|| {
-        logger::info("用户点击 X 关闭主窗口，已隐藏到托盘继续后台运行");
+    // 手动关闭主窗口（点 X）：只隐藏到托盘，程序继续后台运行；退出只能走托盘菜单「退出」。
+    // 托盘初始化失败时没有退出入口，点 X 直接退出，避免留下无法恢复的隐形进程。
+    let has_tray = _tray.is_some();
+    ui.window().on_close_requested(move || {
+        if has_tray {
+            logger::info("用户点击 X 关闭主窗口，已隐藏到托盘继续后台运行");
+        } else {
+            logger::warn("托盘不可用，关闭主窗口即退出程序");
+            let _ = slint::quit_event_loop();
+        }
         slint::CloseRequestResponse::HideWindow
     });
 
