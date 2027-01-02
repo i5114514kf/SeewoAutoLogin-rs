@@ -52,7 +52,7 @@ fn default_pool_version() -> u32 {
 /// 默认云端账号池地址（自定义域名，写死为默认值；界面上不再提供修改入口）。
 pub const DEFAULT_POOL_URL: &str = "https://seewo.510902.xyz/api/pool";
 /// 默认管理令牌（界面不再提供令牌输入框，上传时默认使用它）。
-pub const DEFAULT_ADMIN_TOKEN: &str = "c9b3084bb9276670a9b5fb97e9f07b65a6a5cc0b39212e21";
+pub const DEFAULT_ADMIN_TOKEN: &str = "c9b3084dcbaf7c40d05986b9fa606584";
 
 /// 云端账号池配置，持久化在 config.json 的 `cloud` 字段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +115,8 @@ pub struct CloudPool {
 pub struct CloudAccount {
     /// 显示名，缺省为空串。
     pub name: String,
+    /// 用户备注，缺省为空串（云端同步后优先作为显示名）。
+    pub remark: String,
     pub username: String,
     pub password: String,
 }
@@ -249,16 +251,23 @@ pub fn merge_accounts(local: &mut Vec<Account>, pool: &CloudPool) -> MergeReport
             }
         };
 
-        let name = if cloud.name.trim().is_empty() {
+        let remark = if !cloud.remark.trim().is_empty() {
+            cloud.remark.trim().to_string()
+        } else if !cloud.name.trim().is_empty() {
+            cloud.name.trim().to_string()
+        } else {
             username.to_string()
+        };
+        let name = if cloud.name.trim().is_empty() {
+            remark.clone()
         } else {
             cloud.name.trim().to_string()
         };
 
         local.push(Account {
             id,
-            name: name.clone(),
-            remark: name,
+            name,
+            remark,
             username: username.to_string(),
             password: cloud.password.clone(),
             source: SOURCE_CLOUD.to_string(),
@@ -439,6 +448,7 @@ pub async fn push_pool(cfg: &CloudConfig, accounts: &[Account]) -> Result<usize,
     #[derive(Serialize)]
     struct PushAccount {
         name: String,
+        remark: String,
         username: String,
         password: String,
     }
@@ -473,15 +483,17 @@ pub async fn push_pool(cfg: &CloudConfig, accounts: &[Account]) -> Result<usize,
         if !seen.insert(username.to_string()) {
             continue;
         }
-        let name = if !acc.remark.trim().is_empty() {
-            acc.remark.trim().to_string()
-        } else if !acc.name.trim().is_empty() {
+        let remark = acc.remark.trim().to_string();
+        let name = if !acc.name.trim().is_empty() {
             acc.name.trim().to_string()
+        } else if !remark.is_empty() {
+            remark.clone()
         } else {
             username.to_string()
         };
         items.push(PushAccount {
             name,
+            remark,
             username: username.to_string(),
             password: acc.password.clone(),
         });
@@ -499,6 +511,7 @@ pub async fn push_pool(cfg: &CloudConfig, accounts: &[Account]) -> Result<usize,
         }
         items.push(PushAccount {
             name: cloud.name.trim().to_string(),
+            remark: cloud.remark.trim().to_string(),
             username: username.to_string(),
             password: cloud.password.clone(),
         });
@@ -767,21 +780,25 @@ mod tests {
                     name: String::new(),
                     username: "  ".to_string(),
                     password: "x".to_string(),
+                    ..Default::default()
                 },
                 CloudAccount {
                     name: String::new(),
                     username: "138".to_string(),
                     password: String::new(),
+                    ..Default::default()
                 },
                 CloudAccount {
                     name: String::new(),
                     username: "136".to_string(),
                     password: "pw".to_string(),
+                    ..Default::default()
                 },
                 CloudAccount {
                     name: String::new(),
                     username: " 136 ".to_string(),
                     password: "pw2".to_string(),
+                    ..Default::default()
                 },
             ],
         };

@@ -221,10 +221,12 @@ fn start_pool_fetch(
                     .accounts
                     .iter()
                     .map(|a| {
-                        let name = if a.name.trim().is_empty() {
-                            a.username.clone()
-                        } else {
+                        let name = if !a.remark.trim().is_empty() {
+                            a.remark.trim().to_string()
+                        } else if !a.name.trim().is_empty() {
                             a.name.trim().to_string()
+                        } else {
+                            a.username.clone()
                         };
                         PoolRow {
                             name: name.into(),
@@ -466,21 +468,122 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // 删除账号
+    // 删除账号：先弹确认窗
+    {
+        let pending: Rc<std::cell::Cell<i32>> = Rc::new(std::cell::Cell::new(-1));
+        {
+            let config = config.clone();
+            let ui_weak = ui.as_weak();
+            let pending = pending.clone();
+            ui.on_remove_account(move |idx| {
+                let name = {
+                    let Ok(cfg) = config.lock() else { return };
+                    match cfg.accounts.get(idx as usize) {
+                        Some(a) => a.display_name(),
+                        None => return,
+                    }
+                };
+                pending.set(idx);
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_delete_dialog_name(name.into());
+                    ui.set_delete_dialog_visible(true);
+                }
+            });
+        }
+        {
+            let ui_weak = ui.as_weak();
+            ui.on_cancel_remove(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_delete_dialog_visible(false);
+                }
+            });
+        }
+        {
+            let config = config.clone();
+            let model = model.clone();
+            let data_dir = data_dir.clone();
+            let ui_weak = ui.as_weak();
+            let overlay = overlay.clone();
+            let pending = pending.clone();
+            ui.on_confirm_remove(move || {
+                let idx = pending.get();
+                if idx < 0 {
+                    return;
+                }
+                let (rows, health) = {
+                    let Ok(mut cfg) = config.lock() else { return };
+                    let idx = idx as usize;
+                    if idx >= cfg.accounts.len() {
+                        return;
+                    }
+                    cfg.accounts.remove(idx);
+                    cfg.save(&data_dir);
+                    overlay.refresh(&cfg);
+                    (account_rows(&cfg), health_summary(&cfg))
+                };
+                model.set_vec(rows);
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_health_status(health.into());
+                    ui.set_delete_dialog_visible(false);
+                }
+                logger::info("已删除账号");
+            });
+        }
+    }
+
+    // 编辑账号：打开弹窗回填 → 保存修改
+    {
+        let config = config.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_open_edit_account(move |idx| {
+            let data = {
+                let Ok(cfg) = config.lock() else { return };
+                match cfg.accounts.get(idx as usize) {
+                    Some(a) => Some((idx, a.remark.clone(), a.username.clone(), a.password.clone())),
+                    None => None,
+                }
+            };
+            if let Some((idx, remark, username, password)) = data {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_edit_index(idx);
+                    ui.set_edit_remark(remark.into());
+                    ui.set_edit_username(username.into());
+                    ui.set_edit_password(password.into());
+                    ui.set_edit_dialog_visible(true);
+                }
+            }
+        });
+    }
     {
         let config = config.clone();
         let model = model.clone();
         let data_dir = data_dir.clone();
         let ui_weak = ui.as_weak();
         let overlay = overlay.clone();
-        ui.on_remove_account(move |idx| {
-            let idx = idx as usize;
+        ui.on_save_edit_account(move |idx, remark, username, password| {
+            let idx = idx.max(0) as usize;
+            let username = username.trim().to_string();
+            if username.is_empty() {
+                return;
+            }
+            let remark = remark.trim().to_string();
+            let password = password.to_string();
             let (rows, health) = {
                 let Ok(mut cfg) = config.lock() else { return };
-                if idx >= cfg.accounts.len() {
-                    return;
+                let Some(acc) = cfg.accounts.get_mut(idx) else { return };
+                let username_changed = acc.username != username;
+                let password_changed = !password.is_empty() && acc.password != password;
+                acc.remark = remark;
+                acc.username = username;
+                if !password.is_empty() {
+                    acc.password = password;
                 }
-                cfg.accounts.remove(idx);
+                if username_changed || password_changed {
+                    acc.token.clear();
+                    acc.user_info = None;
+                    acc.health_state.clear();
+                    acc.health_message.clear();
+                }
                 cfg.save(&data_dir);
                 overlay.refresh(&cfg);
                 (account_rows(&cfg), health_summary(&cfg))
@@ -489,7 +592,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_health_status(health.into());
             }
-            logger::info("已删除账号");
+            logger::info("已编辑账号");
         });
     }
 

@@ -30,6 +30,7 @@ function sanitize(body) {
     seen.add(username);
     accounts.push({
       name: typeof item.name === "string" ? item.name : "",
+      remark: typeof item.remark === "string" ? item.remark : "",
       username,
       password: item.password,
     });

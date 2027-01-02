@@ -206,9 +206,20 @@ export component MainWindow inherits Window {
     in-out property <int> pool-selected-count: 0;
     in-out property <string> pool-selected-text: "";
     in-out property <[PoolRow]> pool-rows: [];
+    in-out property <bool> edit-dialog-visible: false;
+    in-out property <int> edit-index: -1;
+    in-out property <string> edit-remark: "";
+    in-out property <string> edit-username: "";
+    in-out property <string> edit-password: "";
+    in-out property <bool> delete-dialog-visible: false;
+    in-out property <string> delete-dialog-name: "";
 
     callback add-account(string, string, string);
+    callback open-edit-account(int);
+    callback save-edit-account(int, string, string, string);
     callback remove-account(int);
+    callback confirm-remove();
+    callback cancel-remove();
     callback login-account(int);
     callback toggle-autostart(bool);
     callback refresh-all();
@@ -362,14 +373,17 @@ export component MainWindow inherits Window {
                                     height: parent.height;
                                 }
 
-                                HorizontalLayout {
+                                VerticalLayout {
                                     x: 0;
                                     y: 0;
                                     width: parent.width;
                                     height: parent.height;
+                                    alignment: center;
                                     padding-left: 14px;
                                     padding-right: 14px;
-                                    spacing: 14px;
+
+                                    HorizontalLayout {
+                                        spacing: 14px;
 
                                     Rectangle {
                                         width: 38px;
@@ -409,7 +423,9 @@ export component MainWindow inherits Window {
                                         }
                                     }
 
-                                    Rectangle {
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
                                         height: 24px;
                                         width: pill-text.preferred-width + 26px;
                                         border-radius: 12px;
@@ -425,17 +441,32 @@ export component MainWindow inherits Window {
                                             horizontal-alignment: center;
                                             vertical-alignment: center;
                                         }
+                                        }
                                     }
 
-                                    AppButton {
+                                    VerticalLayout {
+                                        alignment: center;
+                                        AppButton {
                                         label: "登录";
                                         kind: 1;
                                         clicked => { root.login-account(i); }
+                                        }
                                     }
-                                    AppButton {
+                                    VerticalLayout {
+                                        alignment: center;
+                                        AppButton {
+                                        label: "编辑";
+                                        clicked => { root.open-edit-account(i); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        AppButton {
                                         label: "删除";
                                         kind: 2;
                                         clicked => { root.remove-account(i); }
+                                        }
+                                    }
                                     }
                                 }
                             }
@@ -532,11 +563,6 @@ export component MainWindow inherits Window {
                                         color: Theme.text;
                                         font-size: 15px;
                                         font-weight: 600;
-                                    }
-                                    Text {
-                                        text: "以 --minimized 启动，只驻留托盘";
-                                        color: Theme.text-3;
-                                        font-size: 12px;
                                     }
                                     if root.autostart-status != "" : Text {
                                         text: root.autostart-status;
@@ -730,15 +756,20 @@ export component MainWindow inherits Window {
                                         clicked => { root.toggle-pool(i); }
                                     }
 
-                                    HorizontalLayout {
+                                    VerticalLayout {
                                         x: 0;
                                         y: 0;
                                         width: parent.width;
                                         height: parent.height;
+                                        alignment: center;
                                         padding-left: 12px;
                                         padding-right: 12px;
-                                        spacing: 12px;
 
+                                        HorizontalLayout {
+                                            spacing: 12px;
+
+                                        VerticalLayout {
+                                            alignment: center;
                                         Rectangle {
                                             width: 20px;
                                             height: 20px;
@@ -759,6 +790,7 @@ export component MainWindow inherits Window {
                                                 vertical-alignment: center;
                                             }
                                         }
+                                        }
 
                                         VerticalLayout {
                                             spacing: 2px;
@@ -776,6 +808,7 @@ export component MainWindow inherits Window {
                                                 color: Theme.text-3;
                                                 font-size: 11px;
                                             }
+                                        }
                                         }
                                     }
                                 }
@@ -910,6 +943,191 @@ export component MainWindow inherits Window {
                                     root.add-password = "";
                                     root.add-dialog-visible = false;
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ============ 编辑账号弹窗 ============
+    if root.edit-dialog-visible : Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: rgba(0, 0, 0, 0.62);
+
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.edit-dialog-visible = false; }
+        }
+
+        VerticalLayout {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 420px;
+                    background: #1a1b22;
+                    border-radius: 16px;
+                    border-width: 1px;
+                    border-color: #343746;
+
+                    TouchArea {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                    }
+
+                    VerticalLayout {
+                        padding: 22px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "编辑账号";
+                            color: Theme.text;
+                            font-size: 18px;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: "备注";
+                            color: Theme.text-2;
+                            font-size: 12px;
+                        }
+                        InputField {
+                            text <=> root.edit-remark;
+                            placeholder: "备注名";
+                        }
+
+                        Text {
+                            text: "希沃账号";
+                            color: Theme.text-2;
+                            font-size: 12px;
+                        }
+                        InputField {
+                            text <=> root.edit-username;
+                            placeholder: "手机号或用户名";
+                        }
+
+                        Text {
+                            text: "密码";
+                            color: Theme.text-2;
+                            font-size: 12px;
+                        }
+                        InputField {
+                            text <=> root.edit-password;
+                            placeholder: "密码";
+                            password: true;
+                        }
+
+                        Rectangle { height: 4px; }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: end;
+                            AppButton {
+                                label: "取消";
+                                clicked => { root.edit-dialog-visible = false; }
+                            }
+                            AppButton {
+                                label: "保存";
+                                kind: 1;
+                                clicked => {
+                                    root.save-edit-account(root.edit-index, root.edit-remark, root.edit-username, root.edit-password);
+                                    root.edit-dialog-visible = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ============ 删除确认弹窗 ============
+    if root.delete-dialog-visible : Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: rgba(0, 0, 0, 0.62);
+
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.cancel-remove(); }
+        }
+
+        VerticalLayout {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 400px;
+                    background: #1a1b22;
+                    border-radius: 16px;
+                    border-width: 1px;
+                    border-color: #343746;
+
+                    TouchArea {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                    }
+
+                    VerticalLayout {
+                        padding: 22px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "删除账号";
+                            color: Theme.text;
+                            font-size: 18px;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: "确定要删除「" + root.delete-dialog-name + "」吗？";
+                            color: Theme.text-2;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle { height: 6px; }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: end;
+                            AppButton {
+                                label: "取消";
+                                clicked => { root.cancel-remove(); }
+                            }
+                            AppButton {
+                                label: "删除";
+                                kind: 2;
+                                clicked => { root.confirm-remove(); }
                             }
                         }
                     }
